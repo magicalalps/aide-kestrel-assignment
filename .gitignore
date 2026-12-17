@@ -1,0 +1,14 @@
+# Data is never committed: regenerate with generate_dataset.py
+data/
+data_*/
+lakehouse/
+spark-warehouse/
+metastore_db/
+derby.log
+.venv/
+__pycache__/
+*.pyc
+.env
+.streamlit/secrets.toml
+.DS_Store
+lakehouse_*/
