@@ -10,7 +10,8 @@ documented definitions, and serves the results in four places:
   (plain-English questions answered by Claude, which shows every query it ran)
 - **data-quality checks**: `ops.dq_results`
 
-Read [`DECISIONS.md`](DECISIONS.md) first. Source-documentation problems are listed in
+Read [`DECISIONS.md`](DECISIONS.md) first. The assignment brief and the feed contract document
+(`02_Feed_Contracts.md`) are supplied with the assignment pack and are not reproduced here. Source-documentation problems are listed in
 [`docs/FEED_CONTRACT_ERRATA.md`](docs/FEED_CONTRACT_ERRATA.md).
 
 ## Cold start (one machine)
@@ -77,7 +78,6 @@ app/                Streamlit app
 docs/               generated catalogue, feed-contract errata
 tests/              pytest
 generate_dataset.py the shipped generator (unchanged)
-assignment_pack/    the brief and source documentation as received
 ```
 
 ## How it works

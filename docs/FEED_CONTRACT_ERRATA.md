@@ -1,6 +1,6 @@
 # Feed contract errata
 
-`assignment_pack/02_Feed_Contracts.md` is partial and partly wrong. Where the
+The feed contract supplied with the assignment pack (`02_Feed_Contracts.md`) is partial and partly wrong. Where the
 contract and the data disagree, the pipeline follows the data. Each entry below
 gives the evidence and the data-quality check that will fail if the behaviour
 changes. Check results: `ops.dq_results`, or `uv run kestrel check`.

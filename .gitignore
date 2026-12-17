@@ -12,3 +12,6 @@ __pycache__/
 .streamlit/secrets.toml
 .DS_Store
 lakehouse_*/
+
+# The assignment brief and source documentation are supplied separately, not published
+assignment_pack/
