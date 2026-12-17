@@ -1,0 +1,343 @@
+# Kestrel Provisions KPI catalogue: the single source of truth for metric definitions.
+#
+# docs/KPI_CATALOGUE.md is generated from this file (`uv run kestrel docs`).
+# The Streamlit app and the "Ask" assistant read this file directly, so a
+# definition changed here changes everywhere at once.
+#
+# status:
+#   governed      agreed definition, source data fit for decisions
+#   provisional   definition sound, but a known source gap limits it; use with the caveat
+#   indicative    directional only; not for targets, bonuses or board packs
+#   not_fit       published so the gap is visible; do not use for decisions
+#
+# Owners are business roles, not people, because people move. The named
+# individuals in the brief are noted where they raised the requirement.
+
+conventions:
+  business_date: >
+    The Asia/Kolkata (IST) calendar date of the event. POS timestamps arrive in
+    UTC and are converted; IST has no daylight saving, so the offset is a fixed +05:30.
+  fiscal_calendar: Kestrel's fiscal year runs April to March (FY27 = Apr 2026 - Mar 2027). Quarters Q1 = Apr-Jun.
+  reporting_week: >
+    Thursday to Wednesday, labelled by the Wednesday ("report_week_ending"), to match
+    the weeks used in the published Finance weekly report.
+  currency: INR. "crore" = 1e7.
+  channel: >
+    The outlet's channel as classified in the ERP outlet master at the moment of
+    the sale (point in time). The channel typed at the till is kept as till_channel.
+  lineage: >
+    Every governed fact row carries _source_file and _source_row: the raw Parquet
+    file and the row index inside it.
+
+kpis:
+  # ------------------------------------------------------------------ sales
+  - id: gross_sales
+    name: Gross sales
+    domain: Sales
+    status: governed
+    owner: Group Finance (Finance MIS); requested by the Group CFO
+    definition: >
+      Value of goods sold through partner points of sale, before line discounts
+      and excluding tax: quantity sold multiplied by unit price, summed over every
+      distinct sale line.
+    formula: sum(qty_sold * unit_price)
+    grain: Sale line; aggregates to any date, channel, region, category or outlet.
+    filters_exclusions:
+      - Collector duplicates removed; one row per (txn_id, txn_line_no). About 2.1% of raw rows.
+      - Dated by IST business date of the sale, not the date the file arrived.
+      - No returns or cancellations exist in the feed, so none are netted.
+    source_feeds: [pos_transactions, erp_cdc/outlet_master, erp_cdc/product_master]
+    gold_tables: [gold.fct_sales_line, gold.agg_sales_daily]
+    queries: [sales/gross_sales_by_channel_quarter, sales/sales_trend_weekly, sales/trace_figure_to_source_rows]
+    limitations:
+      - Covers POS partner channels only. It is sell-out at partner tills, not Kestrel's invoiced revenue (ERP orders are a separate measure).
+      - unit_price is documented as "per unit"; for case (CS) lines we take it as the price per case sold. The lost vendor release note would settle this.
+      - Recent days can restate. Lines arrive up to 3 days late, so the last 3 days of any figure are provisional.
+      - Channel totals depend on the ERP classification, and 85% of outlets were reclassified in the period. See outlet_channel_changes.
+
+  - id: net_sales
+    name: Net sales
+    domain: Sales
+    status: governed
+    owner: Group Finance (Finance MIS)
+    definition: Gross sales less line-level discounts, excluding tax.
+    formula: sum(qty_sold * unit_price - discount_amount)
+    grain: Sale line.
+    filters_exclusions: [Same as gross_sales.]
+    source_feeds: [pos_transactions]
+    gold_tables: [gold.fct_sales_line, gold.agg_sales_daily]
+    queries: [sales/gross_sales_by_channel_quarter, sales/sales_trend_weekly]
+    limitations: [Basket-level or invoice-level discounts, if any exist, are not in the feed.]
+
+  - id: units_sold_eaches
+    name: Units sold (eaches)
+    domain: Sales
+    status: provisional
+    owner: Group Finance (Finance MIS) with Supply Chain Planning
+    definition: >
+      Number of consumer units sold. Lines sold in cases are converted to eaches
+      using the SKU's eaches-per-case.
+    formula: sum(qty_sold * eaches_per_uom), where eaches_per_uom = 1 for EA and eaches_per_case for CS
+    grain: Sale line.
+    filters_exclusions:
+      - Same dedup and dating as gross_sales.
+      - Eaches-per-case comes from uom_conversion. For the 46 SKUs (4.2%) missing from that table it falls back to product_master.case_pack, which agrees with the table on every SKU present in both.
+    source_feeds: [pos_transactions, reference/uom_conversion, erp_cdc/product_master]
+    gold_tables: [gold.fct_sales_line, gold.agg_sales_daily]
+    queries: [sales/units_sold_eaches_by_month]
+    limitations:
+      - Before the feed's schema change (ingest 2025-10-01) there is no unit-of-measure column. Those lines are assumed to be eaches. After the change about 19% of lines are cases, so pre-October eaches are probably understated. Reliable from October 2025; flagged per row as uom_source.
+
+  - id: basket_count
+    name: Basket count
+    domain: Sales
+    status: provisional
+    owner: Group Finance (Finance MIS)
+    definition: Number of distinct shopper transactions (basket_id) with at least one sale line in the period.
+    formula: count(DISTINCT basket_id)
+    grain: Distinct count. Not additive across days or channels; always compute from fct_sales_line.
+    filters_exclusions: [Same as gross_sales.]
+    source_feeds: [pos_transactions]
+    gold_tables: [gold.fct_sales_line]
+    queries: [sales/gross_sales_by_channel_quarter]
+    limitations:
+      - In the feed a basket_id can appear across several days and outlets, which a real basket cannot. Counts are of distinct ids, not verified shopper visits.
+
+  - id: legacy_report_variance
+    name: Variance to published Finance weekly report
+    domain: Sales
+    status: governed
+    owner: Group Finance (Finance MIS); requested by the Group CFO
+    definition: >
+      The difference between the gross sales published to the board for a week
+      and channel, and governed gross sales for the same week and channel. It is
+      split into the parts explained by duplicates, by booking on file-arrival
+      date instead of sale date, and by channel classification, plus an
+      unexplained remainder.
+    formula: published_gross - governed_gross = duplicate_effect + timing_effect + channel_effect + unexplained_vs_feeds
+    grain: Reporting week (Thu-Wed) x channel.
+    filters_exclusions:
+      - Week ending 2025-01-01 contains only one day of data and is flagged as partial.
+      - Days after the last published week (2026-06-25 to 2026-06-30) have no published figure.
+    source_feeds: [reference/legacy_finance_weekly_report, pos_transactions]
+    gold_tables: [gold.finance_weekly_reconciliation]
+    queries: [sales/finance_report_reconciliation_summary, sales/finance_report_reconciliation_weekly, sales/channel_till_vs_erp]
+    limitations:
+      - The published figures cannot be reproduced from the raw feeds. Our replay of the documented legacy logic (ingest date, no dedup, till channel) differs from the published figure by 35-59% per week on average. The unexplained column is therefore large. The report must have another undocumented input or transformation; we did not invent one to force a match.
+
+  # ------------------------------------------------------------------ cold chain
+  - id: chilled_trip_breach_rate
+    name: Chilled trip breach rate
+    domain: Cold chain
+    status: provisional
+    owner: Supply Chain Operations (Head of Supply Chain Operations)
+    definition: >
+      Share of chilled reefer trips during which the product was above 8 C for a
+      sustained period: at least two consecutive valid readings above 8.0 C, no
+      more than 120 minutes apart.
+    formula: count(trips where sustained_excursion_pairs > 0) / count(trips)
+    grain: Trip = one device on one IST service day.
+    filters_exclusions:
+      - Fahrenheit readings (COLDEYE) are converted to Celsius. When temp_unit is null (8% of rows), the unit is inferred from the vendor.
+      - The firmware 2.1.4 device clock is corrected (offset detected from the data, currently +7h) before assigning readings to a day.
+      - Duplicate readings removed; null readings (sensor dropouts) ignored.
+      - Trips with fewer than 6 valid readings are excluded (they cannot evidence a sustained excursion).
+      - Chilled = trip median temperature not below -5 C. Today every trip is chilled.
+    source_feeds: [reefer_telemetry]
+    gold_tables: [gold.fct_reefer_trip]
+    queries: [cold_chain/chilled_trip_breach_rate_by_month, cold_chain/excursion_definition_comparison, cold_chain/breached_trips_detail]
+    limitations:
+      - There is no trip id. "Trip" is a device-day proxy, because route and warehouse change on almost every reading. A real trip id from TMS would change the denominator.
+      - Cannot be cut by carrier. Telemetry has no carrier field, and no master links device or vehicle to carrier_master.
+      - At ~20 readings a day (one every ~70 min), a short excursion between readings is invisible. "Sustained" means it spanned at least one sampling interval.
+      - The 8 C upper bound is from the feed contract. Below-band readings (< 2 C) are measured (below_band_readings) but not counted as breaches, which follows the contract; frozen-damage risk for chilled goods is not covered.
+      - The 2-readings / 120-minute rule is our proposal and needs Supply Chain sign-off. The comparison query shows the alternatives.
+
+  - id: excursion_reading_rate
+    name: Excursion reading rate
+    domain: Cold chain
+    status: governed
+    owner: Supply Chain Operations
+    definition: Share of valid temperature readings above 8.0 C, after unit normalisation and dedup.
+    formula: sum(excursion_readings) / sum(valid_readings)
+    grain: Reading; aggregated via trip.
+    filters_exclusions: [Same normalisation as chilled_trip_breach_rate.]
+    source_feeds: [reefer_telemetry]
+    gold_tables: [gold.fct_reefer_trip]
+    queries: [cold_chain/excursion_definition_comparison, cold_chain/chilled_trip_breach_rate_by_month]
+    limitations:
+      - This is a sensor-level measure, not a product-exposure measure. Use it for device and vendor health, not for product loss.
+      - The "around a third" figure quoted by Supply Chain is what you get by reading COLDEYE Fahrenheit values as Celsius: 38.3% of readings. Corrected, it is 7.2%.
+
+  - id: trip_any_excursion_rate
+    name: Trips with any excursion reading
+    domain: Cold chain
+    status: indicative
+    owner: Supply Chain Operations
+    definition: Share of trips with at least one valid reading above 8.0 C. This is the feed contract's literal definition, published for comparison.
+    formula: count(trips where excursion_readings > 0) / count(trips)
+    grain: Trip (device-day).
+    filters_exclusions: [Same normalisation as chilled_trip_breach_rate.]
+    source_feeds: [reefer_telemetry]
+    gold_tables: [gold.fct_reefer_trip]
+    queries: [cold_chain/excursion_definition_comparison]
+    limitations:
+      - Rises mechanically with sampling frequency. With 20 readings a trip and a 7% reading rate, three quarters of trips "breach". It measures how often a door opens, not whether product was at risk.
+
+  # ------------------------------------------------------------------ warehouse
+  - id: dock_to_dispatch_hours
+    name: Dock-to-dispatch cycle time (median hours)
+    domain: Warehouse
+    status: not_fit
+    owner: Supply Chain Operations (Warehousing)
+    definition: >
+      For an order at a warehouse, the hours from the first RECEIVE scan to the
+      last DISPATCH scan. Reported as the median over plausible cycles.
+    formula: percentile_50(last_dispatch_ist - first_receive_ist) over cycles with both ends present, dispatch after receipt, and length <= 72h
+    grain: Order x warehouse.
+    filters_exclusions:
+      - Requires both a RECEIVE and a DISPATCH scan for the same order at the same warehouse.
+      - Excludes cycles where dispatch precedes receipt, and cycles over 72h (configurable). These almost certainly join unrelated handlings that share an order number.
+      - Timestamps are site-local wall clock, converted through warehouse_master.timezone (all IST today).
+    source_feeds: [wms_scan_events, reference/warehouse_master]
+    gold_tables: [gold.fct_order_cycle]
+    queries: [warehouse/dock_to_dispatch_by_warehouse, warehouse/cycle_stitch_diagnostics]
+    limitations:
+      - Only ~0.01% of order-warehouse scan groups stitch into a plausible cycle (10-21 cycles per warehouse over 18 months). The median is computed on a tiny, possibly biased sample.
+      - An order's scans are spread over an average of 3.6 warehouses and 4.7 days, and only 12.5% of scans happen at the warehouse the ERP order is assigned to. Either order_number in WMS is not the ERP order, or the feed is badly mis-keyed. That needs a conversation with the WMS owner before this KPI can be fixed.
+      - About 6.5% of scans are never emitted (handheld buffer loss), so stage sequences have holes.
+
+  - id: cycle_stitch_coverage
+    name: Cycle-time stitch coverage
+    domain: Warehouse
+    status: governed
+    owner: Data platform team
+    definition: Share of order-warehouse scan groups that yield a plausible dock-to-dispatch cycle. This is the health measure that says whether dock_to_dispatch_hours can be trusted.
+    formula: count(plausible cycles) / count(order-warehouse groups)
+    grain: Order x warehouse.
+    filters_exclusions: []
+    source_feeds: [wms_scan_events]
+    gold_tables: [gold.fct_order_cycle]
+    queries: [warehouse/cycle_stitch_diagnostics, warehouse/dock_to_dispatch_by_warehouse]
+    limitations: []
+
+  # ------------------------------------------------------------------ service
+  - id: on_time_dispatch_rate
+    name: On-time dispatch rate
+    domain: Service level
+    status: provisional
+    owner: Supply Chain Operations (Customer Service)
+    definition: >
+      Of orders whose ERP record reached DISPATCHED, the share first dispatched on
+      or before the requested delivery date. This is a proxy for service level;
+      true on-time-in-full cannot be measured from the feeds.
+    formula: count(dispatched orders where date(first_dispatched_ist) <= requested_delivery_date) / count(dispatched orders)
+    grain: Sales order (current state, deleted orders excluded).
+    filters_exclusions:
+      - Orders hard-deleted in the ERP (0.9%) are excluded.
+    source_feeds: [erp_cdc/sales_order_header]
+    gold_tables: [gold.fct_order]
+    queries: [service/on_time_dispatch_by_month]
+    limitations:
+      - The ERP never records DELIVERED, a delivery timestamp or delivered quantity, so neither "on time" (to the customer) nor "in full" is observable.
+      - Only a third of orders ever reach DISPATCHED. The rest stop at CONFIRMED or PICKED. We cannot tell whether they were never dispatched or the ERP was never updated; see dispatch_recorded_rate.
+
+  - id: dispatch_recorded_rate
+    name: Dispatch recorded rate
+    domain: Service level
+    status: governed
+    owner: Supply Chain Operations (Customer Service)
+    definition: Share of (non-deleted) orders whose ERP lifecycle reached DISPATCHED.
+    formula: count(orders with a DISPATCHED status change) / count(orders)
+    grain: Sales order.
+    filters_exclusions: [Deleted orders excluded.]
+    source_feeds: [erp_cdc/sales_order_header]
+    gold_tables: [gold.fct_order]
+    queries: [service/on_time_dispatch_by_month]
+    limitations: [Measures ERP status completeness as much as operations.]
+
+  # ------------------------------------------------------------------ orders
+  - id: order_value_reported
+    name: Order value (as reported)
+    domain: Orders
+    status: governed
+    owner: Group Finance (Order to Cash)
+    definition: Gross order value of current, non-deleted sales orders exactly as the ERP holds it.
+    formula: sum(order_value_gross)
+    grain: Sales order, current state.
+    filters_exclusions:
+      - CDC replayed in (__op_ts, __seq) order; hard-deleted orders removed (a delete is terminal, even though its __op_ts is stamped at insert time).
+    source_feeds: [erp_cdc/sales_order_header]
+    gold_tables: [gold.fct_order]
+    queries: [orders/order_value_by_source]
+    limitations:
+      - Not comparable across source systems. PARTNER_API values carry an estimated ~8.8% uplift (believed to be freight; open Finance ticket).
+
+  - id: order_value_comparable
+    name: Order value (comparable across sources)
+    domain: Orders
+    status: provisional
+    owner: Group Finance (Order to Cash)
+    definition: >
+      Order value with the estimated PARTNER_API uplift removed, so all three
+      source systems can be compared or summed.
+    formula: sum(order_value_gross / estimated_gross_uplift_factor), where the factor = PARTNER_API mean gross / mean gross of the other sources (1.0 for them)
+    grain: Sales order, current state.
+    filters_exclusions: [Same as order_value_reported.]
+    source_feeds: [erp_cdc/sales_order_header]
+    gold_tables: [gold.fct_order, gold.order_source_profile]
+    queries: [orders/order_value_by_source]
+    limitations:
+      - The factor is a statistical estimate, re-derived every run, not a per-order correction. Tax and discount do not show the uplift (ratio ~1.00), which supports the freight hypothesis but does not prove it. Close the Finance ticket with invoice data to replace the estimate.
+
+  - id: order_count
+    name: Order count
+    domain: Orders
+    status: governed
+    owner: Group Finance (Order to Cash)
+    definition: Number of current, non-deleted sales orders.
+    formula: count(order_number)
+    grain: Sales order.
+    filters_exclusions: [Hard-deleted orders excluded.]
+    source_feeds: [erp_cdc/sales_order_header]
+    gold_tables: [gold.fct_order]
+    queries: [orders/order_value_by_source]
+    limitations: []
+
+  # ------------------------------------------------------------------ master data
+  - id: outlet_channel_changes
+    name: Outlet channel reclassifications
+    domain: Master data
+    status: governed
+    owner: Sales Operations (customer master owner)
+    definition: Each change of an outlet's channel in the ERP outlet master, with the time it took effect.
+    formula: count of consecutive outlet versions where channel differs
+    grain: Outlet x change.
+    filters_exclusions:
+      - Versions ordered by commit time then capture sequence, not by extract file.
+      - Changes committed after an outlet's delete are ignored.
+    source_feeds: [erp_cdc/outlet_master]
+    gold_tables: [gold.outlet_channel_change, gold.dim_outlet_history]
+    queries: [master_data/outlet_channel_changes, master_data/outlet_channel_change_summary]
+    limitations:
+      - 2,050 of 2,400 outlets (85%) changed channel at least once in 18 months, 4,635 changes in all. That is implausible as real reclassification. Sales Ops must confirm whether ERP updates are overwriting channel, because governed channel sales depend on it.
+
+  # ------------------------------------------------------------------ data health
+  - id: data_gap_days
+    name: Data gap days
+    domain: Data health
+    status: governed
+    owner: Data platform team
+    definition: >
+      Days on which a feed, or a gateway or warehouse within it, delivered no data
+      or less than half its usual volume, or on which a file listed in the
+      ingestion manifest could not be read.
+    formula: rows on day < 0.5 x trailing 28-day median (or 0), OR manifest partition status not OK
+    grain: Day x feed x scope (feed, gateway, warehouse, file).
+    filters_exclusions: []
+    source_feeds: [all raw feeds, _manifest/expected_partitions]
+    gold_tables: [ops.data_gaps, ops.feed_daily_volume, ops.manifest_reconciliation, ops.dq_results]
+    queries: [data_quality/missing_data_days, data_quality/manifest_reconciliation, data_quality/feed_daily_volume, data_quality/dq_check_results]
+    limitations:
+      - The ERP CDC feeds are not in the manifest, so file-level loss there is detectable only by volume.
+      - A gateway that is down for 28+ consecutive days becomes its own baseline. Long outages need the manifest or an expected-device register.
