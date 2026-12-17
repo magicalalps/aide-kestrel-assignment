@@ -13,5 +13,6 @@ __pycache__/
 .DS_Store
 lakehouse_*/
 
-# The assignment brief and source documentation are supplied separately, not published
+# The assignment brief, source documentation and data generator are supplied separately, not published
 assignment_pack/
+generate_dataset.py

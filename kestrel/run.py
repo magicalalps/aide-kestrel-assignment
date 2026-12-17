@@ -41,7 +41,8 @@ def run_sql_dir(spark, layer: str, log=print) -> None:
 
 def cmd_run(args) -> int:
     if not RAW_DIR.exists():
-        print(f"Raw data not found at {RAW_DIR}. Generate it first:\n"
+        print(f"Raw data not found at {RAW_DIR}. Set KESTREL_DATA_DIR to the shipped dataset, or copy\n"
+              f"the assignment's generate_dataset.py here and run:\n"
               f"  uv run python generate_dataset.py --scale 1 --out data", file=sys.stderr)
         return 2
     from .spark import get_spark

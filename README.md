@@ -27,7 +27,8 @@ uv sync
 
 # 2. data: not committed. Either point at the shipped dataset ...
 export KESTREL_DATA_DIR=/path/to/AIDE_Assignment_Pack/data
-#    ... or regenerate it exactly (fixed seed, ~1 minute):
+#    ... or regenerate it with the assignment's generator (supplied separately, not in this repo;
+#    copy generate_dataset.py into the repo root first; fixed seed, ~1 minute):
 uv run python generate_dataset.py --scale 1 --out data
 
 # 3. build everything: bronze -> silver -> gold -> checks -> docs (~5-6 minutes on a laptop)
@@ -77,8 +78,10 @@ catalogue/kpis.yml  the KPI catalogue (source of truth)
 app/                Streamlit app
 docs/               generated catalogue, feed-contract errata
 tests/              pytest
-generate_dataset.py the shipped generator (unchanged)
 ```
+
+The assignment brief, feed contracts and `generate_dataset.py` are supplied with the assignment
+pack and are not published here.
 
 ## How it works
 
