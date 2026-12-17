@@ -34,6 +34,11 @@ fixed because the data cannot support it.
   uplift, estimated each run (1.088×; tax shows none, which is consistent with freight).
 - *Eaches before October 2025* are assumed, because the feed had no unit of measure; flagged per row.
 - Where contract and data disagreed, data won: 19 items in `docs/FEED_CONTRACT_ERRATA.md`.
+- *Spark serves the app too.* Gold is Delta, not precomputed answers, so every page and every Ask question
+  runs SQL at read time. Spark runs it, which costs a JVM start (~15 s on first load). DuckDB or delta-rs
+  would read gold in under a second at this size, but would add a second SQL dialect. The library and Ask
+  would need porting and testing against it. I kept one engine, so the SQL that builds gold is the SQL that
+  queries it, and both move to Databricks unchanged. If startup matters, serve the overview from DuckDB first.
 
 **Next two weeks.** (1) Put the channel, excursion-rule and cycle-time questions to their owners; nothing
 else moves the numbers as much. (2) Incremental ingestion: file tracking, `MERGE` by partition, a restatement
