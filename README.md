@@ -80,7 +80,7 @@ sql/gold/           dimensions, facts, reconciliation, ops tables
 sql/library/        the query library, by domain; header comments declare title, KPIs, parameters
 catalogue/kpis.yml  the KPI catalogue (source of truth)
 app/                Streamlit app
-docs/               generated catalogue, feed-contract errata
+docs/               generated catalogue, feed-contract errata, pipeline design
 tests/              pytest
 ```
 
