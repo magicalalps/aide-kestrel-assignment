@@ -1,14 +1,14 @@
 # Decisions
 
 **Built.** A local Spark + Delta lakehouse (bronze → silver → gold → ops), run end to end by
-`uv run kestrel run` (5.5 min from cold). It has 33 data-quality checks; 17 KPIs in one catalogue,
-validated against the code on every run; a 20-query parameterised library; a Streamlit app; and **Ask**.
+`uv run kestrel run` (a full build from cold, then incremental). It has 49 data-quality checks (33 run on
+silver before gold is built); 17 KPIs in one catalogue, validated against the code on every run; a
+24-query parameterised library; a Streamlit app; and **Ask**.
 Ask is Claude over gold/ops only, behind a read-only SQL guard, and it shows every query it ran. Every
 gold fact row carries its raw file and row index. Why Spark: I can defend it, and the same SQL runs on
 Databricks at 100x.
 
-**Not built, deliberately.** Incremental loads (every run rebuilds; idempotent and simple at this size),
-orchestration, dashboard polish, a semantic-layer product, and any tuning to make our numbers match the
+**Not built, deliberately.** Orchestration, dashboard polish, a semantic-layer product, and any tuning to make our numbers match the
 Finance report. Cold chain by carrier is missing because no join path exists. WMS cycle time is not
 fixed because the data cannot support it.
 
@@ -40,9 +40,37 @@ fixed because the data cannot support it.
   would need porting and testing against it. I kept one engine, so the SQL that builds gold is the SQL that
   queries it, and both move to Databricks unchanged. If startup matters, serve the overview from DuckDB first.
 
+- *Bad data: quarantine and report, don't fail.* A run never stops on input. Missing feed folders or
+  manifest, unreadable files, type drift, renamed columns and bad rows are each handled and written to
+  `ops.pipeline_issues`; bad rows stay in silver as `QUARANTINED` (with reasons) and are left out of gold.
+  ERROR checks still mean "the numbers are wrong", but they are reported, not fatal (`--strict` for CI).
+  The cost: a broken feed now produces a partial gold quietly unless someone reads the issue log or the
+  Data health page; alerting on `ERROR` issues is the missing piece.
+- *Type drift.* A value is cast to the column's one type only when the cast does not change it; anything
+  else is kept as text in `_rescued_data` (the Auto Loader pattern). *Renames* are accepted only when the
+  name is related, the type family matches, the values look alike and the two columns are never populated
+  together. The POS `qty` → `quantity_units` rename is now found this way, not hard-coded. A rename with
+  no values to compare against is decided on name and type alone, and says so.
+- *Temperature unit from values.* A reefer runs at -25..+10 °C, so a device-day median above 150 is Kelvin
+  and 25-150 is Fahrenheit. At or below 25 it is ambiguous (Celsius, or frozen goods in Fahrenheit), so
+  the device's own history decides, then the vendor's, then Celsius is assumed and flagged.
+- *Incremental where data moves fast.* POS, telemetry, WMS and ERP orders: bronze appends new files,
+  silver MERGEs, gold replaces affected months or order keys. Masters and reference data are overwritten,
+  but only when one of their files changed: every full-rebuild step records a signature of its inputs
+  (the SQL text, the Delta version of each table it reads, the staging view definition, content
+  fingerprints for small ops tables) and is skipped when that signature is unchanged. A run with no
+  new files takes ~85s instead of ~180s, most of it Spark startup and checks;
+  when they change, gold diffs the dimension against the version it was last built from (Delta time
+  travel) and re-derives only the months that change reaches. Two inputs force a full rebuild by design:
+  the PARTNER_API uplift (estimated from all orders, so `fct_order` rebuilds when it moves) and the
+  telemetry unit/clock inference (if a device's decision flips, every reading must use the same one).
+  Verified: two incremental runs over injected bad data produce gold identical, row for row, to one full
+  refresh of the same files. Known gap: a raw file rewritten in place is re-loaded, but silver keeps keys
+  the new version no longer contains (reported as `FILE_CHANGED`; `--full-refresh` clears it).
+
 **Next two weeks.** (1) Put the channel, excursion-rule and cycle-time questions to their owners; nothing
-else moves the numbers as much. (2) Incremental ingestion: file tracking, `MERGE` by partition, a restatement
-window for late POS rows. (3) Databricks: Unity Catalog, a Workflows job, checks as expectations. (4) An
+else moves the numbers as much. (2) Alert on `ERROR` rows in `ops.pipeline_issues`; dedup within a bounded late
+window instead of against all of silver. (3) Databricks: Unity Catalog, a Workflows job, checks as expectations. (4) An
 eval set for Ask: 50 questions with reference SQL, scored on every prompt change. (5) Schema contract tests
 in bronze, with alerting.
 
@@ -54,5 +82,5 @@ telemetry already spills 14 GB). The nightly full rebuild outgrows a two-hour wi
 machine. Fixes in order: process only new partitions and dedup within the late window (POS is at most
 3 days late); compact small files at landing; then a cluster. The point-in-time outlet join (262 s at 10x)
 is next. Ask and the app read gold aggregates and barely notice volume. The likeliest real failure is a
-feed changing shape. Bronze absorbs it (`mergeSchema`); silver's explicit columns then fail loudly. That
-is intended, but nothing alerts anyone yet.
+feed changing shape. Bronze now absorbs type and name drift and staging maps it to the contract, so the
+run continues and reports it; nothing alerts anyone yet.

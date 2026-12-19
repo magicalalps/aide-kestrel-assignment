@@ -12,6 +12,9 @@
 -- longer than 72 hours almost certainly joins scans of unrelated handlings that
 -- happen to share an order number, so only cycles of 0-72h count towards the
 -- KPI. The threshold is a judgement; the query library exposes it as a parameter.
+--
+-- Scans silver QUARANTINED are left out. INCREMENTAL by order_number: an order
+-- with a new scan, or a changed ERP order, has all its rows re-derived.
 
 CREATE OR REPLACE TABLE gold.fct_order_cycle USING DELTA LOCATION '${lake}/gold/fct_order_cycle' AS
 WITH agg AS (
@@ -22,7 +25,7 @@ WITH agg AS (
          min(CASE WHEN event_type = 'PICK'     THEN event_ts_ist END) AS first_pick_ist,
          max(CASE WHEN event_type = 'DISPATCH' THEN event_ts_ist END) AS last_dispatch_ist,
          array_sort(collect_set(event_type)) AS stages_seen
-  FROM silver.wms_scan GROUP BY 1, 2
+  FROM silver.wms_scan WHERE _dq_status <> 'QUARANTINED' AND ${scope} GROUP BY 1, 2
 )
 SELECT a.*,
        w.region_name,

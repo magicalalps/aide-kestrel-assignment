@@ -15,20 +15,30 @@
 --   breached trip         a trip with at least one sustained excursion
 -- Both the strict "any reading" and the sustained figure are published, so the
 -- definition can be argued about with numbers on the table.
+--
+-- Readings silver QUARANTINED (implausible temperature after unit conversion)
+-- are counted per trip but never used as valid readings. Readings with no
+-- device or no readable time cannot be placed in a trip and are left out.
+--
+-- INCREMENTAL by service_month: only months with new readings are rebuilt.
 
-CREATE OR REPLACE TABLE gold.fct_reefer_trip USING DELTA LOCATION '${lake}/gold/fct_reefer_trip' AS
+CREATE OR REPLACE TABLE gold.fct_reefer_trip USING DELTA LOCATION '${lake}/gold/fct_reefer_trip'
+PARTITIONED BY (service_month) AS
 WITH r AS (
   SELECT device_id, service_date, telemetry_vendor, firmware_version, vehicle_registration,
          reading_ts_ist, temp_c, temp_value_raw, is_dropout, door_open, clock_offset_hours,
-         unit_was_inferred, warehouse_code, gateway_id
+         unit_was_inferred, warehouse_code, gateway_id,
+         (_dq_status = 'QUARANTINED') AS is_quarantined, _source_file, _source_row
   FROM silver.telemetry_reading
+  WHERE device_id IS NOT NULL AND service_date IS NOT NULL AND ${scope}
 ),
 v AS (
   SELECT *,
          lag(temp_c)         OVER w AS prev_temp_c,
          lag(reading_ts_ist) OVER w AS prev_ts
-  FROM r WHERE NOT is_dropout
-  WINDOW w AS (PARTITION BY device_id, service_date ORDER BY reading_ts_ist)
+  FROM r WHERE NOT is_dropout AND NOT is_quarantined
+  -- two readings can share a timestamp: order by source position too, so "previous" is deterministic
+  WINDOW w AS (PARTITION BY device_id, service_date ORDER BY reading_ts_ist, _source_file, _source_row)
 ),
 pairs AS (
   SELECT *,
@@ -58,8 +68,9 @@ all_agg AS (
          max(clock_offset_hours) AS clock_offset_hours,
          count(*) AS readings, sum(CASE WHEN is_dropout THEN 1 ELSE 0 END) AS dropout_readings,
          sum(CASE WHEN unit_was_inferred THEN 1 ELSE 0 END) AS unit_inferred_readings,
+         sum(CASE WHEN is_quarantined THEN 1 ELSE 0 END) AS quarantined_readings,
          min(reading_ts_ist) AS first_reading_ist, max(reading_ts_ist) AS last_reading_ist,
-         mode(warehouse_code) AS modal_warehouse_code
+         mode(warehouse_code, true) AS modal_warehouse_code  -- deterministic: lowest code wins a tie
   FROM r GROUP BY 1, 2
 )
 SELECT a.device_id, a.service_date, date_format(a.service_date, 'yyyy-MM') AS service_month,
@@ -68,7 +79,7 @@ SELECT a.device_id, a.service_date, date_format(a.service_date, 'yyyy-MM') AS se
        a.modal_warehouse_code,
        CASE WHEN v.median_temp_c < -5 THEN 'FROZEN' ELSE 'CHILLED' END AS trip_temperature_class,
        a.readings, a.dropout_readings, coalesce(v.valid_readings, 0) AS valid_readings,
-       a.unit_inferred_readings,
+       a.unit_inferred_readings, a.quarantined_readings,
        coalesce(v.excursion_readings, 0) AS excursion_readings,
        coalesce(v.excursion_readings_door_open, 0) AS excursion_readings_door_open,
        coalesce(v.below_band_readings, 0) AS below_band_readings,

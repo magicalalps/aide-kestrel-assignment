@@ -11,12 +11,12 @@
 
 CREATE OR REPLACE TABLE ops.feed_daily_volume USING DELTA LOCATION '${lake}/ops/feed_daily_volume' AS
 WITH series AS (
-  SELECT 'pos_transactions' AS feed, 'feed' AS scope, 'ALL' AS scope_value, to_date(ingest_date) AS d, count(*) AS n FROM bronze.pos_transactions GROUP BY 4
-  UNION ALL SELECT 'reefer_telemetry', 'feed', 'ALL', to_date(dt), count(*) FROM bronze.reefer_telemetry GROUP BY 4
-  UNION ALL SELECT 'reefer_telemetry', 'gateway', gateway_id, to_date(dt), count(*) FROM bronze.reefer_telemetry GROUP BY 3, 4
-  UNION ALL SELECT 'wms_scan_events', 'feed', 'ALL', to_date(dt), count(*) FROM bronze.wms_scan_events GROUP BY 4
-  UNION ALL SELECT 'wms_scan_events', 'warehouse', warehouse_code, to_date(dt), count(*) FROM bronze.wms_scan_events GROUP BY 3, 4
-  UNION ALL SELECT 'erp_sales_order_header', 'feed', 'ALL', to_date(extract_date), count(*) FROM bronze.erp_sales_order_header GROUP BY 4
+  SELECT 'pos_transactions' AS feed, 'feed' AS scope, 'ALL' AS scope_value, to_date(ingest_date) AS d, count(*) AS n FROM stg_pos_transactions GROUP BY 4
+  UNION ALL SELECT 'reefer_telemetry', 'feed', 'ALL', to_date(dt), count(*) FROM stg_reefer_telemetry GROUP BY 4
+  UNION ALL SELECT 'reefer_telemetry', 'gateway', gateway_id, to_date(dt), count(*) FROM stg_reefer_telemetry GROUP BY 3, 4
+  UNION ALL SELECT 'wms_scan_events', 'feed', 'ALL', to_date(dt), count(*) FROM stg_wms_scan_events GROUP BY 4
+  UNION ALL SELECT 'wms_scan_events', 'warehouse', warehouse_code, to_date(dt), count(*) FROM stg_wms_scan_events GROUP BY 3, 4
+  UNION ALL SELECT 'erp_sales_order_header', 'feed', 'ALL', to_date(extract_date), count(*) FROM stg_erp_sales_order_header GROUP BY 4
 ),
 dims AS (SELECT DISTINCT feed, scope, scope_value FROM series),
 spine AS (
@@ -49,4 +49,4 @@ FROM ops.feed_daily_volume WHERE volume_status IN ('NO_DATA', 'LOW_VOLUME')
 UNION ALL
 SELECT to_date(partition_date), feed, 'file', partition, rows_readable, rows_expected, status,
        'manifest_reconciliation'
-FROM ops.manifest_reconciliation WHERE status NOT IN ('OK', 'NO_MANIFEST_COVERAGE');
+FROM ops.manifest_reconciliation WHERE status NOT IN ('OK', 'NO_MANIFEST_COVERAGE', 'NO_MANIFEST');

@@ -1,4 +1,4 @@
--- ERP change data capture -> history and current state.
+-- ERP master data (outlets, products): slow-moving, re-derived in full every run.
 --
 -- Ordering rule. The feed contract says "take the last record per key from the
 -- most recent file". That is wrong twice over:
@@ -12,15 +12,48 @@
 --      a delete as terminal: once a key has a D, it is deleted from that point.
 --      For outlets, updates that arrive after the delete are ignored and counted
 --      by a data-quality check.
+--
+-- Bad records. A CDC record with no key, an unparseable commit time or an
+-- unknown operation cannot be placed in a key's history. It is not applied,
+-- and is kept in silver.erp_master_rejected with its reasons.
+
+CREATE OR REPLACE TEMP VIEW outlet_cdc AS
+SELECT *,
+       to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") AS op_ts_utc,
+       filter(array(
+         CASE WHEN outlet_code IS NULL THEN 'key_missing' END,
+         CASE WHEN to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") IS NULL THEN 'op_ts_unparseable' END,
+         CASE WHEN __op IS NULL OR __op NOT IN ('I', 'U', 'D') THEN 'op_unrecognised' END
+       ), x -> x IS NOT NULL) AS _reject_reasons
+FROM stg_erp_outlet_master;
+
+CREATE OR REPLACE TEMP VIEW product_cdc AS
+SELECT *,
+       to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") AS op_ts_utc,
+       filter(array(
+         CASE WHEN sku_code IS NULL THEN 'key_missing' END,
+         CASE WHEN to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") IS NULL THEN 'op_ts_unparseable' END,
+         CASE WHEN __op IS NULL OR __op NOT IN ('I', 'U', 'D') THEN 'op_unrecognised' END
+       ), x -> x IS NOT NULL) AS _reject_reasons
+FROM stg_erp_product_master;
+
+CREATE OR REPLACE TABLE silver.erp_master_rejected USING DELTA LOCATION '${lake}/silver/erp_master_rejected' AS
+SELECT 'erp_outlet_master' AS feed, outlet_code AS record_key, _reject_reasons,
+       to_json(struct(outlet_code, __op, __op_ts, __seq, channel, status)) AS record,
+       _source_file, _source_row, '${run_id}' AS _updated_run_id
+FROM outlet_cdc WHERE size(_reject_reasons) > 0
+UNION ALL
+SELECT 'erp_product_master', sku_code, _reject_reasons,
+       to_json(struct(sku_code, __op, __op_ts, __seq, category, case_pack, status)),
+       _source_file, _source_row, '${run_id}'
+FROM product_cdc WHERE size(_reject_reasons) > 0;
 
 -- ---------------------------------------------------------------- outlets (SCD2)
 CREATE OR REPLACE TABLE silver.outlet_history USING DELTA LOCATION '${lake}/silver/outlet_history' AS
 WITH ordered AS (
   SELECT *,
-         to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") AS op_ts_utc,
-         min(CASE WHEN __op = 'D' THEN to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") END)
-           OVER (PARTITION BY outlet_code) AS deleted_at_utc
-  FROM bronze.erp_outlet_master
+         min(CASE WHEN __op = 'D' THEN op_ts_utc END) OVER (PARTITION BY outlet_code) AS deleted_at_utc
+  FROM outlet_cdc WHERE size(_reject_reasons) = 0
 ),
 live AS (   -- drop anything committed after the tombstone, and the tombstone itself
   SELECT * FROM ordered
@@ -29,8 +62,7 @@ live AS (   -- drop anything committed after the tombstone, and the tombstone it
 versioned AS (
   SELECT *,
          row_number() OVER (PARTITION BY outlet_code ORDER BY op_ts_utc, __seq) AS version_no,
-         lead(op_ts_utc) OVER (PARTITION BY outlet_code ORDER BY op_ts_utc, __seq) AS next_op_ts_utc,
-         lead(__seq)     OVER (PARTITION BY outlet_code ORDER BY op_ts_utc, __seq) AS next_seq
+         lead(op_ts_utc) OVER (PARTITION BY outlet_code ORDER BY op_ts_utc, __seq) AS next_op_ts_utc
   FROM live
 )
 SELECT
@@ -45,6 +77,10 @@ SELECT
   (next_op_ts_utc IS NULL AND deleted_at_utc IS NOT NULL)                   AS is_last_before_delete,
   deleted_at_utc + INTERVAL 5 HOURS 30 MINUTES                              AS deleted_at_ist,
   __op AS op, __seq AS seq, extract_date,
+  filter(array(CASE WHEN channel IS NULL THEN 'channel_missing' END,
+               CASE WHEN warehouse_code IS NULL THEN 'warehouse_missing' END,
+               CASE WHEN _rescued_data IS NOT NULL THEN 'value_rescued_from_type_conflict' END),
+         x -> x IS NOT NULL)                                                AS _dq_issues,
   _source_file, _source_row
 FROM versioned;
 
@@ -54,10 +90,8 @@ FROM versioned;
 -- every SKU and flag the deleted ones rather than dropping them.
 CREATE OR REPLACE TABLE silver.product USING DELTA LOCATION '${lake}/silver/product' AS
 WITH ordered AS (
-  SELECT *,
-         to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") AS op_ts_utc,
-         max(CASE WHEN __op = 'D' THEN 1 ELSE 0 END) OVER (PARTITION BY sku_code) AS has_delete
-  FROM bronze.erp_product_master
+  SELECT *, max(CASE WHEN __op = 'D' THEN 1 ELSE 0 END) OVER (PARTITION BY sku_code) AS has_delete
+  FROM product_cdc WHERE size(_reject_reasons) = 0
 ),
 ranked AS (
   SELECT *, row_number() OVER (PARTITION BY sku_code ORDER BY op_ts_utc DESC, __seq DESC) AS rn
@@ -67,37 +101,10 @@ SELECT sku_code, product_name, category, brand, CAST(case_pack AS INT) AS case_p
        mrp, list_price, gst_rate_pct, CAST(shelf_life_days AS INT) AS shelf_life_days,
        CAST(is_chilled AS BOOLEAN) AS is_chilled, status,
        CAST(has_delete AS BOOLEAN) AS is_deleted,
-       op_ts_utc AS last_change_utc, __seq AS seq, _source_file, _source_row
-FROM ranked WHERE rn = 1;
-
--- ---------------------------------------------------------------- sales orders
-CREATE OR REPLACE TABLE silver.sales_order USING DELTA LOCATION '${lake}/silver/sales_order' AS
-WITH ordered AS (
-  SELECT *,
-         to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") AS op_ts_utc,
-         max(CASE WHEN __op = 'D' THEN 1 ELSE 0 END) OVER (PARTITION BY order_number) AS has_delete,
-         max(CASE WHEN __op = 'D' THEN extract_date END) OVER (PARTITION BY order_number) AS delete_extract_date,
-         min(CASE WHEN order_status = 'DISPATCHED' AND __op <> 'D'
-                  THEN to_timestamp_ntz(__op_ts, "yyyy-MM-dd'T'HH:mm:ss'Z'") END)
-           OVER (PARTITION BY order_number) AS first_dispatched_utc,
-         count(*) OVER (PARTITION BY order_number) AS cdc_records
-  FROM bronze.erp_sales_order_header
-),
-ranked AS (
-  SELECT *, row_number() OVER (PARTITION BY order_number ORDER BY op_ts_utc DESC, __seq DESC) AS rn
-  FROM ordered WHERE __op <> 'D'
-)
-SELECT order_number, outlet_code, warehouse_code, route_code,
-       to_date(order_date) AS order_date,
-       to_date(requested_delivery_date) AS requested_delivery_date,
-       order_status, CAST(line_count AS INT) AS line_count,
-       CAST(order_value_gross AS DECIMAL(18,2)) AS order_value_gross,
-       CAST(discount_amount AS DECIMAL(18,2)) AS discount_amount,
-       CAST(tax_amount AS DECIMAL(18,2)) AS tax_amount,
-       source_system,
-       CAST(has_delete AS BOOLEAN) AS is_deleted,
-       to_date(delete_extract_date) AS deleted_in_extract,
-       first_dispatched_utc + INTERVAL 5 HOURS 30 MINUTES AS first_dispatched_ist,
-       op_ts_utc + INTERVAL 5 HOURS 30 MINUTES AS last_change_ist,
-       cdc_records, __seq AS seq, _source_file, _source_row
+       op_ts_utc AS last_change_utc, __seq AS seq,
+       filter(array(CASE WHEN category IS NULL THEN 'category_missing' END,
+                    CASE WHEN case_pack IS NULL OR case_pack <= 0 THEN 'case_pack_missing' END,
+                    CASE WHEN _rescued_data IS NOT NULL THEN 'value_rescued_from_type_conflict' END),
+              x -> x IS NOT NULL) AS _dq_issues,
+       _source_file, _source_row
 FROM ranked WHERE rn = 1;
