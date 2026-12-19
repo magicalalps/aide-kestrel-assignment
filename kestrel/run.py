@@ -1,77 +1,111 @@
 """Pipeline entry point.
 
-    uv run kestrel run            # bronze -> silver -> gold -> checks -> docs
+    uv run kestrel run                  # bronze -> silver -> [checks] -> gold -> checks -> docs
+    uv run kestrel run --full-refresh   # rebuild every table from all raw files
     uv run kestrel run --from silver
-    uv run kestrel check          # data-quality checks only
-    uv run kestrel docs           # regenerate docs/KPI_CATALOGUE.md
+    uv run kestrel run --strict         # exit 1 if an ERROR check failed (the run still completes)
+    uv run kestrel check                # data-quality checks only
+    uv run kestrel docs                 # regenerate docs/KPI_CATALOGUE.md
     uv run kestrel sql "SELECT ..."
     uv run kestrel q list | show <id> | run <id> -p name=value
-    uv run kestrel test-library   # every library query runs with defaults
+    uv run kestrel test-library         # every library query runs with defaults
     uv run kestrel ask "Gross sales by channel last quarter?"
+
+The pipeline never stops on bad data: it quarantines and reports (see
+kestrel.pipeline). Transaction feeds load incrementally; master and reference
+data are overwritten (config.FEED_LOAD_MODE).
 """
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 import time
-from pathlib import Path
 
-from .config import SQL_DIR, LAKE_DIR, RAW_DIR
+from .config import RAW_DIR, STATE_FILE
 
 STAGES = ["bronze", "silver", "gold", "check", "docs"]
 
 
-def split_statements(sql: str) -> list[str]:
-    # Strip line comments, then split on semicolons at end of line. Our SQL
-    # never contains a literal ';' inside a string, which a check enforces.
-    body = "\n".join(l for l in sql.splitlines() if not l.strip().startswith("--"))
-    return [s.strip() for s in re.split(r";\s*\n", body + "\n") if s.strip()]
-
-
-def run_sql_dir(spark, layer: str, log=print) -> None:
-    for f in sorted((SQL_DIR / layer).glob("*.sql")):
-        t = time.time()
-        for stmt in split_statements(f.read_text()):
-            spark.sql(stmt.replace("${lake}", str(LAKE_DIR)))
-        log(f"  {layer}/{f.name:<40} {time.time() - t:6.1f}s")
-    from .spark import register_tables
-    register_tables(spark)
-
-
 def cmd_run(args) -> int:
+    from .issues import Run
+    from .spark import get_spark, register_tables
+    from . import bronze, checks, pipeline, staging
+
     if not RAW_DIR.exists():
-        print(f"Raw data not found at {RAW_DIR}. Set KESTREL_DATA_DIR to the shipped dataset, or copy\n"
-              f"the assignment's generate_dataset.py here and run:\n"
-              f"  uv run python generate_dataset.py --scale 1 --out data", file=sys.stderr)
-        return 2
-    from .spark import get_spark
+        print(f"WARNING: raw data not found at {RAW_DIR}. Set KESTREL_DATA_DIR to the shipped dataset, or\n"
+              f"copy the assignment's generate_dataset.py here and run:\n"
+              f"  uv run python generate_dataset.py --scale 1 --out data\n"
+              f"Continuing: every feed will be reported missing.", file=sys.stderr)
+    full = args.full_refresh
+    if not full and not STATE_FILE.exists():
+        full = True
+        print("No pipeline state found (first run, or lakehouse built by an older version): full refresh.")
+    run = Run(full_refresh=full)
     spark = get_spark("kestrel-pipeline")
     start = STAGES.index(args.from_stage)
     t0 = time.time()
+    failed_checks: list[str] = []
+    print(f"run {run.run_id}  mode={'full refresh' if full else 'incremental'}")
+    views_ready = False
     for stage in STAGES[start:]:
         print(f"[{stage}]")
-        if stage == "bronze":
-            from . import bronze
-            bronze.run(spark)
-            from .spark import register_tables
-            register_tables(spark)
-        elif stage in ("silver", "gold"):
-            run_sql_dir(spark, stage)
-        elif stage == "check":
-            from . import checks
-            checks.run(spark)
-        elif stage == "docs":
-            from . import catalogue
-            catalogue.render()
+        ts = time.time()
+        try:
+            if stage == "bronze":
+                bronze.run(spark, run, full)
+                register_tables(spark)
+            elif stage == "silver":
+                staging.decide_mappings(spark, run)
+                staging.register_views(spark)
+                views_ready = True
+                pipeline.run_silver(spark, run)
+                try:
+                    run.flush(spark)   # the silver checks read this run's issue log
+                except Exception as e:  # noqa: BLE001
+                    print(f"  could not write issue log: {e}", file=sys.stderr)
+                print("[check: silver, before gold]")
+                failed_checks += checks.run(spark, stage="silver", run_id=run.run_id)
+            elif stage == "gold":
+                if not views_ready:
+                    staging.register_views(spark)
+                    views_ready = True
+                pipeline.run_gold(spark, run)
+            elif stage == "check":
+                if not views_ready:
+                    staging.register_views(spark)
+                    views_ready = True
+                failed_checks += checks.run(spark, stage="gold", run_id=run.run_id,
+                                            replace=False)
+            elif stage == "docs":
+                from . import catalogue
+                catalogue.render()
+        except Exception as e:  # noqa: BLE001 - a stage failing is reported; later stages still run
+            run.issue(stage, "STAGE_FAILED", "ERROR", action="stage stopped; later stages run on what exists",
+                      detail=f"{type(e).__name__}: {str(e)[:800]}")
+            run.step(stage, stage, "-", "FAILED", None, time.time() - ts, str(e)[:800])
+        try:
+            run.flush(spark)
+        except Exception as e:  # noqa: BLE001
+            print(f"  could not write issue log: {e}", file=sys.stderr)
+
+    print(f"[summary] run {run.run_id}")
+    print(f"  issues: {run.counts.get('ERROR', 0)} ERROR, {run.counts.get('WARN', 0)} WARN, "
+          f"{run.counts.get('INFO', 0)} INFO   -> ops.pipeline_issues")
+    print(f"  ERROR checks failed: {len(failed_checks)}{': ' + ', '.join(failed_checks) if failed_checks else ''}"
+          f"   -> ops.dq_results")
+    print("  quarantined rows: ops.quarantine_summary; per-step modes: ops.run_log")
     print(f"done in {time.time() - t0:.0f}s")
+    if args.strict and (failed_checks or run.counts.get("ERROR", 0)):
+        return 1
     return 0
 
 
 def cmd_check(args) -> int:
     from .spark import get_spark
-    from . import checks
-    failed = checks.run(get_spark("kestrel-check"))
+    from . import checks, staging
+    spark = get_spark("kestrel-check")
+    staging.register_views(spark)
+    failed = checks.run(spark)
     return 1 if failed and args.strict else 0
 
 
@@ -130,6 +164,10 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run the pipeline")
     r.add_argument("--from", dest="from_stage", choices=STAGES, default="bronze")
+    r.add_argument("--full-refresh", action="store_true",
+                   help="ignore what was loaded before: re-read every file and rebuild every table")
+    r.add_argument("--strict", action="store_true",
+                   help="exit 1 if an ERROR check failed or a step failed (the run still completes)")
     r.set_defaults(fn=cmd_run)
     c = sub.add_parser("check", help="run data-quality checks")
     c.add_argument("--strict", action="store_true", help="exit 1 if any ERROR check fails")

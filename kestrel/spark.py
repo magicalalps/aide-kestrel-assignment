@@ -48,3 +48,7 @@ def register_tables(spark: SparkSession) -> None:
 
 def table_path(layer: str, name: str) -> str:
     return str(LAKE_DIR / layer / name)
+
+
+def table_exists(layer: str, name: str) -> bool:
+    return (LAKE_DIR / layer / name / "_delta_log").exists()

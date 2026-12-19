@@ -31,7 +31,8 @@ export KESTREL_DATA_DIR=/path/to/AIDE_Assignment_Pack/data
 #    copy generate_dataset.py into the repo root first; fixed seed, ~1 minute):
 uv run python generate_dataset.py --scale 1 --out data
 
-# 3. build everything: bronze -> silver -> gold -> checks -> docs (~5-6 minutes on a laptop)
+# 3. build everything: bronze -> silver -> checks -> gold -> checks -> docs
+#    (first run is a full build; later runs load only new transaction files)
 uv run kestrel run
 
 # 4. use it
@@ -54,14 +55,16 @@ Everything else works without credentials.
 
 | Command | What it does |
 |---|---|
-| `uv run kestrel run [--from bronze\|silver\|gold\|check\|docs]` | Run the pipeline, or resume from a stage |
+| `uv run kestrel run [--from bronze\|silver\|gold\|check\|docs]` | Run the pipeline (incremental after the first run), or resume from a stage |
+| `uv run kestrel run --full-refresh` | Ignore what was loaded before; re-read every file and rebuild every table |
+| `uv run kestrel run --strict` | As `run`, but exit 1 if an ERROR check or a step failed (the run still completes) |
 | `uv run kestrel check [--strict]` | Data-quality checks; `--strict` exits 1 if any ERROR check fails |
 | `uv run kestrel q list \| show <id> \| run <id> -p name=value` | Query library |
 | `uv run kestrel sql "SELECT ..."` | Ad-hoc Spark SQL against `bronze.* silver.* gold.* ops.*` |
 | `uv run kestrel ask "..."` | Plain-English question; prints each SQL statement run, then the answer |
 | `uv run kestrel docs` | Validate `catalogue/kpis.yml` against the library and pipeline, and render it |
 | `uv run kestrel test-library` | Run every library query with default parameters |
-| `uv run pytest` | Fast tests: SQL guard, parameter validation, catalogue consistency |
+| `uv run pytest` | Fast tests: SQL guard, parameter validation, catalogue consistency, schema-drift rules |
 
 Configuration is by environment variable (see `.env.example`): `KESTREL_DATA_DIR`,
 `KESTREL_LAKE_DIR`, `KESTREL_DRIVER_MEMORY` (default 6g), `KESTREL_SHUFFLE_PARTITIONS`,
@@ -70,7 +73,8 @@ Configuration is by environment variable (see `.env.example`): `KESTREL_DATA_DIR
 ## Layout
 
 ```
-kestrel/            Python: Spark session, bronze ingestion, SQL runner, checks, library, catalogue, ask
+kestrel/            Python: Spark session, bronze ingestion, staging (contract + schema drift),
+                    pipeline (incremental orchestration), checks, issue log, library, catalogue, ask
 sql/silver/         cleaning and conforming, one file per source (Spark SQL, read top to bottom)
 sql/gold/           dimensions, facts, reconciliation, ops tables
 sql/library/        the query library, by domain; header comments declare title, KPIs, parameters
@@ -86,17 +90,47 @@ pack and are not published here.
 ## How it works
 
 ```
-raw Parquet ──► bronze (Delta)        as landed, plus _source_file and _source_row on every row;
-                                      every file's footer checked against the manifest first,
-                                      unreadable files quarantined, not fatal
-            ──► silver (Delta)        dedup, UTC→IST, schema drift, units, clock offset,
-                                      CDC replay (SCD2 for outlets), all in plain Spark SQL
-            ──► gold (Delta)          conformed dims and facts, Finance reconciliation,
-                                      cold-chain trips, order cycle, ops gap detection
-            ──► checks                ops.dq_results (ERROR = our logic is broken,
+raw Parquet ──► bronze (Delta)        as landed, plus _source_file, _source_row, _run_id, _rescued_data;
+                                      transaction feeds append only new files, master data is overwritten
+            ──► staging (views)       each feed in its contract shape: renamed columns mapped only when
+                                      their values show the same information, missing columns as NULL
+            ──► silver (Delta)        dedup, UTC→IST, units, clock offset, CDC replay (SCD2 for outlets);
+                                      transaction tables MERGE new rows; every row kept and labelled
+                                      OK / WARN / QUARANTINED with its reasons in _dq_issues
+            ──► checks (silver)       before gold is built
+            ──► gold (Delta)          conformed dims and facts (quarantined rows left out), Finance
+                                      reconciliation, cold-chain trips, order cycle, ops gap detection;
+                                      facts replace only the months or orders that changed
+            ──► checks (gold)         ops.dq_results (ERROR = our logic is broken,
                                       WARN = known source defect, sized)
             ──► catalogue / library / app / ask
 ```
+
+**Bad data does not stop the run.** Everything the pipeline could not use as-is is handled and
+reported, and the run carries on with the good data:
+
+| Problem | What happens | Reported in |
+|---|---|---|
+| Feed folder missing, or no files | Feed skipped this run; last loaded data kept (an empty table is created from the contract if there was none) | `ops.pipeline_issues` |
+| Manifest missing or unreadable | Run continues; partitions marked `NO_MANIFEST` | `ops.pipeline_issues`, `ops.manifest_reconciliation` |
+| Unreadable file | Not loaded (quarantined); retried if the file changes | `ops.pipeline_issues`, `ops.file_inventory` |
+| Same column, different type in different files | Cast to one type where the value is unchanged (`"12"` → 12); values that would change (`"N/A"`, `"2.5"` → int) are kept as text in `_rescued_data`, NULL in the column | `ops.pipeline_issues` (`TYPE_CONFLICT`, `TYPE_CAST_LOSSLESS`) |
+| Column under a different name | Used for the contract column only if name, type and values show the same information and the two are never both populated; otherwise kept in bronze but not used | `ops.column_mapping`, `ops.pipeline_issues` |
+| Bad row (no key, unreadable time, implausible temperature, ...) | Kept in silver as `QUARANTINED` with reasons, left out of gold | `ops.quarantine_summary` |
+| Missing temperature unit, or `cs`/`celsius`/`kelvin` spellings | Spellings normalised; missing units read from the values (Kelvin > 150, Fahrenheit 25-150 by device-day median), else device then vendor history; all published in °C | `silver.telemetry_reading.unit_basis` |
+| A SQL step fails | Step skipped, its tables keep their previous version, later steps run | `ops.pipeline_issues`, `ops.run_log` |
+
+**Incremental loads.** Transaction feeds (POS, telemetry, WMS, ERP sales orders) are incremental:
+bronze reads only files it has not loaded (tracked by path, size and modification time in
+`ops.file_inventory`), silver MERGEs only those rows, and gold replaces only the months
+(sales, trips) or order keys (orders, order cycle) they touch. Slow-moving data (ERP outlet and
+product masters, reference CSVs) is overwritten in full whenever any of its files is new, changed or
+removed, and left as it is otherwise; when it changes, gold works out which months the change
+reaches (e.g. sales of a reclassified outlet from the date of the change) and re-derives those.
+Every other full-rebuild step (silver reference/master/context/summary, gold dimensions,
+reconciliation, data gaps) is skipped when its SQL and every table it reads are unchanged since
+its last build. `ops.run_log` says, table by table, what each run did and why.
+Watermarks and input fingerprints live in `lakehouse/_state/pipeline_state.json`.
 
 Tables are Delta under `lakehouse/<layer>/<table>` and are addressed as `<layer>.<table>`
 in SQL. Local Spark has no persistent metastore, so `kestrel.spark.register_tables` re-registers
@@ -118,10 +152,12 @@ drills from a figure down to those rows. Delta time travel gives the history of 
 | 6 | Outlets that changed channel, and when | `master_data/outlet_channel_changes` |
 | 7 | Order value by source system, comparability | `orders/order_value_by_source` |
 | 8 | Days missing data, and how we would know | `data_quality/missing_data_days` |
+| - | What the last run quarantined, rescued, mapped or skipped | `data_quality/pipeline_issues`, `data_quality/quarantine_summary`, `data_quality/column_mapping`, `data_quality/run_steps` |
 
 ## Tests
 
 `uv run pytest` runs in seconds without Spark or data. It covers the SQL guard,
-library parameter validation, injection attempts, and catalogue-to-code consistency.
+library parameter validation, injection attempts, catalogue-to-code consistency, and the
+schema-drift rules (lossless casts, rename judgement, unit spellings).
 `uv run kestrel test-library` and `uv run kestrel check --strict` are the
 integration tests against a built lakehouse.

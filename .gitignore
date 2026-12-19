@@ -1,6 +1,6 @@
 # Data is never committed: regenerate with generate_dataset.py
-data/
-data_*/
+/data/
+/data_*/
 lakehouse/
 spark-warehouse/
 metastore_db/

@@ -29,7 +29,8 @@ def built_tables() -> set[str]:
     names = set()
     for f in SQL_DIR.glob("*/*.sql"):
         names |= set(re.findall(r"CREATE OR REPLACE TABLE (\w+\.\w+)", f.read_text()))
-    names |= {"ops.file_inventory", "ops.manifest_reconciliation", "ops.dq_results"}
+    names |= {"ops.file_inventory", "ops.manifest_reconciliation", "ops.dq_results", "ops.dq_results_history",
+              "ops.pipeline_issues", "ops.run_log", "ops.column_mapping"}
     return names
 
 

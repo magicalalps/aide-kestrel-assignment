@@ -14,7 +14,7 @@ SELECT calendar_month, channel, category,
        sum(units_eaches)  AS units_eaches,
        sum(qty_sold)      AS qty_as_sold,
        sum(CASE WHEN uom = 'CS' THEN qty_sold ELSE 0 END) AS qty_sold_in_cases,
-       sum(CASE WHEN uom_source = 'assumed_EA_pre_drift' THEN units_eaches ELSE 0 END) AS units_assumed_eaches,
+       sum(CASE WHEN uom_source = 'assumed_EA_missing_uom' THEN units_eaches ELSE 0 END) AS units_assumed_eaches,
        sum(CASE WHEN eaches_conversion_source = 'product_master_fallback' THEN units_eaches ELSE 0 END) AS units_converted_via_fallback
 FROM gold.fct_sales_line
 WHERE calendar_month = (SELECT m FROM target)
