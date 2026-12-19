@@ -6,7 +6,7 @@ documented definitions, and serves the results in four places:
 
 - a **KPI catalogue**: [`catalogue/kpis.yml`](catalogue/kpis.yml), rendered to [`docs/KPI_CATALOGUE.md`](docs/KPI_CATALOGUE.md)
 - a **SQL query library**: [`sql/library/`](sql/library), parameterised and runnable from the CLI or the app
-- a **Streamlit app**: overview, query library, catalogue, Finance reconciliation, data health, and **Ask**
+- a **Streamlit app**: overview, pipeline report (missing files, unreadable files, schema mismatches, renamed columns, quarantined rows, failures, run history), query library, KPI catalogue, Finance reconciliation, data-quality checks, and **Ask**
   (plain-English questions answered by Claude, which shows every query it ran)
 - **data-quality checks**: `ops.dq_results`
 
